@@ -621,4 +621,21 @@ describe("AISDKNative", () => {
       },
     })
   })
+
+  test("drops settings a lenient decode left unset instead of rejecting them as non-JSON", () => {
+    const target: { package?: string; settings?: Record<string, unknown> } = {
+      package: "@opencode/ai/providers/mistral",
+      settings: { apiKey: false },
+    }
+    AISDKNative.rewrite(target, {
+      builtins: Provider.builtinPackages,
+      specifier: "@opencode/ai/providers/mistral",
+      providerID: "mistral-vibe",
+      modelID: "mistral-large-4-0",
+    })
+    expect(Provider.mergeOverlay(target.settings, undefined)).toEqual({})
+    expect(Provider.mergeOverlay({ nested: { apiKey: undefined, keep: 1 } }, undefined)).toEqual({
+      nested: { keep: 1 },
+    })
+  })
 })

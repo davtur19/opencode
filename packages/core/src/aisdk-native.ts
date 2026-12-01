@@ -25,9 +25,8 @@ export function mergeOverlay(
   base: Readonly<Record<string, unknown>> | undefined,
   overlay: Readonly<Record<string, unknown>> | undefined,
 ): Record<string, Json> | undefined {
-  if (base === undefined) return overlay && decodeJsonRecord({ ...overlay })
-  if (overlay === undefined) return decodeJsonRecord({ ...base })
-  return decodeJsonRecord(mergeRecord(base, overlay))
+  if (base === undefined && overlay === undefined) return undefined
+  return decodeJsonRecord(mergeRecord(base ?? {}, overlay ?? {}))
 }
 
 function mergeRecord(
@@ -35,12 +34,13 @@ function mergeRecord(
   overlay: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   return Object.fromEntries(
-    new Set([...Object.keys(base), ...Object.keys(overlay)]).values().map((key): [string, unknown] => {
+    new Set([...Object.keys(base), ...Object.keys(overlay)]).values().flatMap((key): [string, unknown][] => {
       const left = base[key]
       const right = overlay[key]
-      if (right === undefined) return [key, left]
-      if (isRecord(left) && isRecord(right)) return [key, mergeRecord(left, right)]
-      return [key, right]
+      const merged = right === undefined ? left : isRecord(left) && isRecord(right) ? mergeRecord(left, right) : right
+      // JSON has no `undefined`: lenient decodes leave keys present but unset, and callers validate the result as JSON.
+      const value = isRecord(merged) ? mergeRecord(merged, {}) : merged
+      return value === undefined ? [] : [[key, value]]
     }),
   )
 }
