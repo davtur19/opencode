@@ -6994,6 +6994,14 @@ describe("SessionRunnerLLM", () => {
 
   scenario("recovers when the provider stream goes silent before output", function* (s) {
     yield* s.admit("Stall recovery")
+    // The AI loop yields before its first step event, so let the fake clock move while the
+    // test waits for the stall and retry timers instead of relying on a single manual adjust.
+    yield* Effect.gen(function* () {
+      while (true) {
+        yield* Effect.yieldNow
+        yield* TestClock.adjust("1 second")
+      }
+    }).pipe(Effect.forkScoped)
     yield* s.llm.push(TestLLM.hangAfter(LLMEvent.stepStart({ index: 0 })))
     yield* s.llm.push(TestLLM.text("Recovered after stall", "stall-recovery"))
 
@@ -7008,6 +7016,7 @@ describe("SessionRunnerLLM", () => {
     const run = yield* s.resume.pipe(Effect.forkChild)
     yield* Queue.take(started)
     yield* TestClock.adjust(STALL_TIMEOUT)
+    yield* TestClock.adjust(STALL_CHECK_INTERVAL)
     yield* Queue.take(scheduled)
     yield* TestClock.adjust("2400 millis")
     yield* Fiber.join(run)
