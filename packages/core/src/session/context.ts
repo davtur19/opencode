@@ -167,10 +167,6 @@ const layer = Layer.effect(
       const agent = yield* agents.select(session.agent)
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
-      const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
-      // Spawn only the MCP servers this Session's permissions can reach; servers denied for this
-      // agent start when a Session that can use them selects here (e.g. an allowed subagent).
-      yield* mcpTools.demand(permissions)
       const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
       const [selected, hasWebSearch, fullCodeMode, opencodeApi, codeModeAgents] = yield* Effect.all(
         [
@@ -186,9 +182,11 @@ const layer = Layer.effect(
       const policyModel = selected?.info ?? (fallbackRef && Model.Info.default(fallbackRef.providerID, fallbackRef.id))
       const tools = yield* registry.snapshot(policy, {
         services,
-        api: Context.make(CodeModeApi.Service, opencodeApi ? api : CodeModeApi.disabled).pipe(
-          Context.add(Location.Service, location),
-        ),
+        // `opencode://` reaches this server's own API, which a confined workspace environment must not.
+        api: Context.make(
+          CodeModeApi.Service,
+          environment.id === Environment.localID ? (opencodeApi ? api : CodeModeApi.disabled) : CodeModeApi.unavailable,
+        ).pipe(Context.add(Location.Service, location)),
         ...(codeModeAgents ? { agents: Context.make(CodeModeAgents.Service, agentRunner) } : {}),
         // An agent that can't run `execute` (such as explore) keeps every tool direct, so give it the flag-off policy.
         tools: modelTools({

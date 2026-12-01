@@ -3,7 +3,7 @@ export * as SessionMessageUsage from "./message-usage.js"
 import { Effect } from "effect"
 import type { DatabaseMigration } from "../database/migration.js"
 
-type Transaction = Parameters<DatabaseMigration.Migration["up"]>[0]
+type Transaction = Parameters<DatabaseMigration.Imperative["up"]>[0]
 
 /**
  * Derived per-message usage index. `session_message.data` holds the full JSON

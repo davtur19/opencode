@@ -13,7 +13,6 @@ import { Permission } from "../permission.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
 import { ReadToolFileSystem } from "./read-filesystem.js"
-import { Wildcard } from "../util/wildcard.js"
 import { effectiveName, normalizedName } from "./runtime.js"
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
@@ -25,34 +24,12 @@ export const namespace = (server: string) => normalizedName({ name: server })
 export const name = (server: string, tool: string) =>
   effectiveName({ name: tool, options: { namespace: namespace(server) } })
 
-/**
- * Whether any tool of this server could be visible under the ruleset, so the server must be
- * running. Permission rules resolve last-wins per action: the server is needed unless a blanket
- * deny covering the whole namespace (`ns_*`, `ns*`, or `*`) still wins for every tool once later
- * carve-outs are applied. Unknown tool names make this conservative on purpose — it may spawn a
- * server only one specific tool can reach, but it never hides a tool the snapshot would show.
- */
-export const usable = (server: string, rules: Permission.Ruleset): boolean => {
-  const ns = namespace(server)
-  // A canary action matches blanket namespace patterns while colliding with no registered tool.
-  const canary = `${ns}___demanded`
-  const denyAt = rules.findLastIndex(
-    (rule) => Wildcard.match(canary, rule.action) && rule.resource === "*" && rule.effect === "deny",
-  )
-  if (denyAt < 0) return true
-  return rules
-    .slice(denyAt + 1)
-    .some((rule) => rule.effect !== "deny" && (Wildcard.match(canary, rule.action) || rule.action.startsWith(ns)))
-}
-
 export interface Interface {
   /**
    * Wait for the initial MCP tool registration, give servers still connecting a bounded chance to
    * finish, then bring the registry up to date without waiting for the debounced reload.
    */
   readonly flush: Effect.Effect<void>
-  /** Starts every server whose tools this ruleset can reach, then refreshes the registry for the caller's snapshot. */
-  readonly demand: (permissions: Permission.Ruleset) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpTool") {}
@@ -142,13 +119,9 @@ export const layer = Layer.effect(
         }),
       )
       .pipe(Effect.forkScoped)
-    // Skip the reload when no server changed its tool list: a reload invalidates the shared
-    // Code Mode catalog that snapshot keeps across Steps.
     const reconcile = lock.withPermit(
       Effect.gen(function* () {
-        const next = yield* mcp.tools()
-        if (next.length === discovered.length && next.every((tool, index) => tool === discovered[index])) return
-        discovered = next
+        discovered = yield* mcp.tools()
         yield* tools.reload()
       }),
     )
@@ -166,16 +139,6 @@ export const layer = Layer.effect(
       Stream.runForEach(() => reconcile),
       Effect.forkScoped({ startImmediately: true }),
     )
-    const demand = Effect.fn("McpTool.demand")(function* (permissions: Permission.Ruleset) {
-      const servers = yield* mcp.servers()
-      yield* Effect.forEach(
-        servers.filter((server) => usable(server.name, permissions)),
-        (server) => mcp.demand(server.name),
-        { concurrency: "unbounded" },
-      )
-      // The snapshot taken right after this select must already contain freshly connected tools.
-      yield* reconcile
-    })
     return Service.of({
       flush: Effect.gen(function* () {
         yield* Fiber.await(initial)
@@ -185,7 +148,6 @@ export const layer = Layer.effect(
         if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
           yield* reconcile
       }),
-      demand,
     })
   }),
 )

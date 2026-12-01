@@ -16,6 +16,7 @@ import {
   RateLimitError,
   UnknownProviderError,
   type UserMessage,
+  TextPart,
 } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { AnthropicMessages, OpenAIResponses } from "@opencode/ai/protocols"
@@ -476,21 +477,13 @@ const layer = Layer.unwrap(
       SessionExecution.Service,
       Effect.gen(function* () {
         const sessionRunner = yield* SessionRunner.Service
-        function drain(
-          sessionID: Session.ID,
-          force: boolean,
-          continuation?: SessionRunner.Continuation,
-        ): Effect.Effect<void, SessionRunner.RunError> {
+        function drain(sessionID: Session.ID, at: SessionRunner.Position): Effect.Effect<void, SessionRunner.RunError> {
           return sessionRunner
-            .drain({ sessionID, force, continuation })
-            .pipe(
-              Effect.flatMap((result) =>
-                result._tag === "Complete" ? Effect.void : drain(sessionID, false, result.continuation),
-              ),
-            )
+            .drain({ sessionID, at })
+            .pipe(Effect.flatMap((result) => (result._tag === "Complete" ? Effect.void : drain(sessionID, result.at))))
         }
         const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
-          drain: (sessionID, force) => drain(sessionID, force),
+          drain: (sessionID, force) => drain(sessionID, { _tag: "Fresh", forced: force }),
         })
         return SessionExecution.Service.of({
           active: coordinator.active,
@@ -860,28 +853,18 @@ const fragmentFixture = (kind: FragmentKind, id: string, chunks: readonly string
   const text = chunks.join("")
   switch (kind) {
     case "text": {
-      const partialEvents = [
-        LLMEvent.stepStart({ index: 0 }),
-        LLMEvent.textStart({ id }),
-        ...chunks.map((text) => LLMEvent.textDelta({ id, text })),
-      ]
+      const partialEvents = [LLMEvent.textStart({ id }), ...chunks.map((text) => LLMEvent.textDelta({ id, text }))]
       const expectedContent = { type: "text", text }
       return {
         delta: SessionEvent.Text.Delta,
         partialEvents,
-        completeEvents: [
-          ...partialEvents,
-          LLMEvent.textEnd({ id }),
-          LLMEvent.stepFinish({ index: 0, reason: { normalized: "stop" } }),
-          LLMEvent.finish({ reason: { normalized: "stop" } }),
-        ],
+        completeEvents: [...partialEvents, LLMEvent.textEnd({ id }), LLMEvent.finish({ reason: "stop" })],
         expectedAssistant: { type: "assistant", finish: "stop", content: [expectedContent] },
         expectedContent,
       }
     }
     case "reasoning": {
       const partialEvents = [
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.reasoningStart({ id }),
         ...chunks.map((text) => LLMEvent.reasoningDelta({ id, text })),
       ]
@@ -889,19 +872,13 @@ const fragmentFixture = (kind: FragmentKind, id: string, chunks: readonly string
       return {
         delta: SessionEvent.Reasoning.Delta,
         partialEvents,
-        completeEvents: [
-          ...partialEvents,
-          LLMEvent.reasoningEnd({ id }),
-          LLMEvent.stepFinish({ index: 0, reason: { normalized: "stop" } }),
-          LLMEvent.finish({ reason: { normalized: "stop" } }),
-        ],
+        completeEvents: [...partialEvents, LLMEvent.reasoningEnd({ id }), LLMEvent.finish({ reason: "stop" })],
         expectedAssistant: { type: "assistant", finish: "stop", content: [expectedContent] },
         expectedContent,
       }
     }
     case "tool input": {
       const partialEvents = [
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolInputStart({ id, name: "echo" }),
         ...chunks.map((text) => LLMEvent.toolInputDelta({ id, name: "echo", text })),
       ]
@@ -1005,7 +982,7 @@ function* verifyPartialFlushOnInterruption(s: Scenario, kind: FragmentKind) {
   )
 
   const runner = yield* SessionRunner.Service
-  const fiber = yield* runner.drain({ sessionID, force: true }).pipe(Effect.forkChild)
+  const fiber = yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.forkChild)
   yield* Deferred.await(streamed)
   yield* Fiber.interrupt(fiber)
   expect(yield* s.context).toMatchObject([
@@ -1049,7 +1026,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(TestLLM.text("Generated title", "text-title"), Stream.never)
     const renamed = yield* watchRename(sessionID)
     const runner = yield* SessionRunner.Service
-    const fiber = yield* runner.drain({ sessionID, force: true }).pipe(Effect.forkChild)
+    const fiber = yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.forkChild)
     yield* Fiber.join(renamed)
 
     expect((yield* s.session.get(sessionID)).title).toBe("Generated title")
@@ -1143,6 +1120,7 @@ describe("SessionRunnerLLM", () => {
         id: Tool.CallID.make("call-location"),
         progress: expect.any(Function),
         cancel: expect.anything(),
+        tool: { call: expect.any(Function) },
       },
     ])
     expect(Array.from(yield* Fiber.join(progressFiber))[0]?.data.metadata).toEqual({ phase: "reading" })
@@ -1185,7 +1163,7 @@ describe("SessionRunnerLLM", () => {
         for (const message of event.messages) {
           const canary = message.metadata?.canary as { context: string[] } | undefined
           if (message.role !== "user" || canary === undefined) continue
-          ;(message.content as Array<UserMessage["content"][number]>).unshift(Message.text(canary.context.join("\n")))
+          ;(message.content as Array<UserMessage["content"][number]>).unshift(TextPart.make(canary.context.join("\n")))
         }
       }),
     )
@@ -1193,7 +1171,7 @@ describe("SessionRunnerLLM", () => {
 
     yield* s.runPrompt("Start")
 
-    expect(s.requests[0]?.messages.at(-1)?.content).toEqual([Message.text("CANARY-TOKEN"), Message.text("Start")])
+    expect(s.requests[0]?.messages.at(-1)?.content).toEqual([TextPart.make("CANARY-TOKEN"), TextPart.make("Start")])
     expect(s.requests[0]?.messages.some((message) => Object.hasOwn(message, "metadata"))).toBe(false)
     const compiled = yield* compileRequest(s.requests[0]!)
     expect(JSON.stringify(compiled.body)).toContain("CANARY-TOKEN")
@@ -1206,7 +1184,7 @@ describe("SessionRunnerLLM", () => {
       Effect.sync(() => {
         for (const message of event.messages) {
           if (message.role !== "user" || message.metadata !== undefined) continue
-          ;(message.content as Array<UserMessage["content"][number]>).unshift(Message.text("EDITED"))
+          ;(message.content as Array<UserMessage["content"][number]>).unshift(TextPart.make("EDITED"))
         }
       }),
     )
@@ -1214,7 +1192,7 @@ describe("SessionRunnerLLM", () => {
 
     yield* s.runPrompt("Start")
 
-    expect(s.requests[0]?.messages.at(-1)?.content).toEqual([Message.text("EDITED"), Message.text("Start")])
+    expect(s.requests[0]?.messages.at(-1)?.content).toEqual([TextPart.make("EDITED"), TextPart.make("Start")])
   })
 
   for (const resume of [false, true]) {
@@ -1355,7 +1333,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("Before moving")
     yield* s.llm.push(TestLLM.text("Done", "text-done"))
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
     yield* stream.started
     yield* s.sessionInbox.admit({
       id: SessionMessage.ID.create(),
@@ -1372,12 +1350,12 @@ describe("SessionRunnerLLM", () => {
     yield* stream.release
     const moved = yield* Fiber.join(run)
 
-    expect(moved).toEqual(SessionRunner.DrainResult.Moved({ stepped: true }))
+    expect(moved).toEqual(SessionRunner.DrainResult.Moved({ at: { _tag: "BetweenTurns" } }))
     expect(idles).toEqual([])
     if (moved._tag !== "Moved") throw new Error("Expected a Location handoff")
 
     // The destination drain has nothing to promote but still owes the idle hook for the step before the move.
-    yield* runner.drain({ sessionID, force: false, stepped: moved.stepped })
+    yield* runner.drain({ sessionID, at: moved.at })
 
     expect(idles).toEqual([sessionID])
     expect(s.requests).toHaveLength(1)
@@ -1619,7 +1597,9 @@ describe("SessionRunnerLLM", () => {
       },
     })
 
-    expect(yield* runner.drain({ sessionID, force: false })).toEqual(SessionRunner.DrainResult.Moved({}))
+    expect(yield* runner.drain({ sessionID })).toEqual(
+      SessionRunner.DrainResult.Moved({ at: { _tag: "Fresh", forced: false } }),
+    )
 
     // Compaction needs the model and instructions, so it reads them and fails; the move does not.
     expect(reads).toBe(1)
@@ -1754,7 +1734,7 @@ describe("SessionRunnerLLM", () => {
       TestLLM.text("Continued", "entry-continuation"),
     )
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
     yield* stream.started
     const compaction = yield* s.sessionInbox.admitCompaction({
       id: SessionMessage.ID.create(),
@@ -1776,13 +1756,13 @@ describe("SessionRunnerLLM", () => {
     yield* stream.release
     const moved = yield* Fiber.join(run)
 
-    expect(moved).toEqual(SessionRunner.DrainResult.Moved({ continuation: { step: 2 } }))
+    expect(moved).toEqual(SessionRunner.DrainResult.Moved({ at: { _tag: "Continue", step: 2 } }))
     expect(s.requests).toHaveLength(1)
     expect(yield* SessionInbox.find(s.db, compaction.id)).toMatchObject({ id: compaction.id })
     if (moved._tag !== "Moved") throw new Error("Expected a Location handoff")
 
     // Location entry considers queued controls even when model work carries across the move.
-    yield* runner.drain({ sessionID, force: false, continuation: moved.continuation })
+    yield* runner.drain({ sessionID, at: moved.at })
 
     expect(s.requests).toHaveLength(3)
     expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- Entry summary\n</summary>")
@@ -1838,7 +1818,7 @@ describe("SessionRunnerLLM", () => {
       s.currentModel = LanguageModel.update(original, { id: "different-deployment" })
       yield* s.session.prompt({ sessionID: forked.id, text: "Switched fork", resume: false })
       yield* s.session.resume(forked.id)
-      expect(s.requests.at(-1)?.messages[0]?.content).toEqual([Message.text("Original request")])
+      expect(s.requests.at(-1)?.messages[0]?.content).toEqual([TextPart.make("Original request")])
       expect(s.requests.at(-1)?.messages.filter((message) => message.role === "system")).toEqual([
         Message.system("Newest instructions"),
       ])
@@ -1852,7 +1832,7 @@ describe("SessionRunnerLLM", () => {
           ?.messages.flatMap((message) => [...message.content])
           .some((part) => part.type === "compaction"),
       ).toBe(false)
-      expect(s.requests.at(-1)?.messages[0]?.content).toEqual([Message.text("Original request")])
+      expect(s.requests.at(-1)?.messages[0]?.content).toEqual([TextPart.make("Original request")])
       expect(
         (yield* s.session.messages({ sessionID: forked.id })).find((message) => message.type === "compaction"),
       ).toMatchObject({ native })
@@ -1973,7 +1953,6 @@ describe("SessionRunnerLLM", () => {
       "stop",
       "providerOptions",
       "http",
-      "headers",
       "toolChoice",
       "cache",
       "tools",
@@ -2091,7 +2070,9 @@ describe("SessionRunnerLLM", () => {
     })
     const select = (s: Scenario, agent: Agent.ID) => s.session.switchAgent({ sessionID, agent })
     const texts = (request: LLMRequest) =>
-      request.messages.flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
+      request.messages.flatMap((message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      )
     const prompt = (request: LLMRequest | undefined) => request?.system.map((part) => part.text).join("\n") ?? ""
 
     scenario("puts a starting agent's instructions in the system prompt", function* (s) {
@@ -2769,7 +2750,7 @@ describe("SessionRunnerLLM", () => {
       ])
       // An advisory drain must not redeliver either steer or rerun compaction.
       const runner = yield* SessionRunner.Service
-      yield* runner.drain({ sessionID, force: false })
+      yield* runner.drain({ sessionID })
       expect(s.requests).toHaveLength(3)
     })
   }
@@ -3134,7 +3115,7 @@ describe("SessionRunnerLLM", () => {
           TestLLM.textWithUsage("Earlier answer", "prefix-answer", 185_000),
           TestLLM.complete(
             {
-              reason: { normalized: "stop" },
+              reason: "stop",
               providerMetadata: { [s.currentModel.provider]: { responseId: "summary" } },
             },
             LLMEvent.textDelta({ id: "prefix-summary", text: "## Objective\n- Checkpoint summary" }),
@@ -3173,9 +3154,8 @@ describe("SessionRunnerLLM", () => {
           "providerOptions",
           "toolChoice",
           "cache",
-          "promptCacheKey",
+          "affinity",
           "http",
-          "headers",
         ] as const)
           expect(compact[field]).toEqual(normal[field])
         expect(compact.toolChoice).toBeUndefined()
@@ -3219,7 +3199,7 @@ describe("SessionRunnerLLM", () => {
                 : TestLLM.text("Let me search the codebase. I will fill in ## Objective later.", "invalid-summary")
           yield* s.llm.push(
             invalid.map((event) =>
-              LLMEvent.is.stepFinish(event)
+              LLMEvent.is.finish(event)
                 ? { ...event, providerMetadata: { openai: { responseId: "rejected-summary-state" } } }
                 : event,
             ),
@@ -3293,7 +3273,7 @@ describe("SessionRunnerLLM", () => {
     )
     const draft = TestLLM.complete(
       {
-        reason: { normalized: "unknown" },
+        reason: "unknown",
         usage: { nonCachedInputTokens: 10 },
         providerMetadata: { openai: { responseId: "discarded-draft" } },
       },
@@ -3302,10 +3282,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(streamDisconnected(), ...draft.slice(0, -1)),
       draft,
-      TestLLM.complete(
-        { reason: { normalized: "error" } },
-        LLMEvent.textDelta({ id: "failed", text: "## Objective\n- Failed draft" }),
-      ),
+      TestLLM.complete({ reason: "error" }, LLMEvent.textDelta({ id: "failed", text: "## Objective\n- Failed draft" })),
       Stream.fail(rateLimited(60_000)),
       TestLLM.textWithUsage("## Objective\n- Accepted summary", "accepted", 30),
     )
@@ -3322,7 +3299,7 @@ describe("SessionRunnerLLM", () => {
       summary: "## Objective\n- Accepted summary",
     })
     expect(JSON.stringify(yield* s.messages)).not.toContain("discarded-draft")
-    expect((yield* s.session.get(sessionID))?.tokens.input).toBe(50)
+    expect((yield* s.session.get(sessionID))?.tokens.input).toBe(40)
   })
 
   scenario("bounds compaction network retries across a template correction", function* (s) {
@@ -3359,12 +3336,9 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Earlier question")
     yield* s.llm.push(
       TestLLM.complete({
-        reason: {
-          normalized: "content-filter",
-          raw: "refusal",
-          category: "cyber",
-          explanation: "This request was declined because it could enable cyber harm.",
-        },
+        reason: "content-filter",
+        raw: "refusal",
+        detail: "This request was declined because it could enable cyber harm.",
       }),
     )
     const compaction = yield* s.session.compact({ sessionID })
@@ -3375,7 +3349,7 @@ describe("SessionRunnerLLM", () => {
       error: {
         type: "provider.content-filter",
         message:
-          "Compaction summary was blocked by the provider (cyber): This request was declined because it could enable cyber harm.",
+          "Compaction summary was blocked by the provider: This request was declined because it could enable cyber harm.",
       },
     })
   })
@@ -3426,7 +3400,7 @@ describe("SessionRunnerLLM", () => {
       s.requests.length = 0
       yield* s.llm.push(
         TestLLM.complete(
-          { reason: { normalized: response } },
+          { reason: response },
           LLMEvent.textDelta({ id: "truncated", text: "## Objective\n- Incomplete summary" }),
         ),
       )
@@ -3559,7 +3533,7 @@ describe("SessionRunnerLLM", () => {
     const answer = (index: number) =>
       TestLLM.complete(
         {
-          reason: { normalized: "stop" },
+          reason: "stop",
           usage: { inputTokens: 60_000, nonCachedInputTokens: 60_000, outputTokens: 10 },
         },
         LLMEvent.textStart({ id: `answer-${index}` }),
@@ -3980,10 +3954,7 @@ describe("SessionRunnerLLM", () => {
   scenario("forces one compaction and retries after provider context overflow", function* (s) {
     yield* setupOverflowRecovery(s)
     yield* s.llm.push(
-      TestLLM.failAfter(
-        providerRejected({ message: "prompt too long", classification: "context-overflow" }),
-        LLMEvent.stepStart({ index: 0 }),
-      ),
+      TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" })),
       TestLLM.text("## Objective\n- Recover overflow", "text-summary"),
       TestLLM.text("Recovered", "text-final"),
     )
@@ -4132,10 +4103,7 @@ describe("SessionRunnerLLM", () => {
   scenario("persists a second context overflow after one recovery", function* (s) {
     yield* setupOverflowRecovery(s)
     const overflow = () =>
-      TestLLM.failAfter(
-        providerRejected({ message: "prompt too long", classification: "context-overflow" }),
-        LLMEvent.stepStart({ index: 0 }),
-      )
+      TestLLM.failAfter(providerRejected({ message: "prompt too long", classification: "context-overflow" }))
     yield* s.llm.push(overflow(), TestLLM.text("## Objective\n- Recover once", "text-summary"), overflow())
     yield* s.admit("Continue")
     expect((yield* s.resume.pipe(Effect.flip)).message).toBe("prompt too long")
@@ -4311,7 +4279,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.complete(
         {
-          reason: { normalized: "tool-calls" },
+          reason: "tool-calls",
           usage: {
             inputTokens: 10,
             nonCachedInputTokens: 8,
@@ -4451,7 +4419,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       Stream.fromIterable(
         TestLLM.complete(
-          { reason: { normalized: "tool-calls" }, usage: { outputTokens: 100, reasoningTokens: 80 } },
+          { reason: "tool-calls", usage: { outputTokens: 100, reasoningTokens: 80 } },
           LLMEvent.toolCall({ id: "call-streamed", name: "echo", input: { text: "hello" } }),
         ),
       ).pipe(
@@ -4722,15 +4690,11 @@ describe("SessionRunnerLLM", () => {
     const tools = yield* s.blockTools(5)
     const providerGate = yield* Deferred.make<void>()
     const initial = Stream.fromIterable([
-      LLMEvent.stepStart({ index: 0 }),
       ...Array.from({ length: 5 }, (_, index) =>
         LLMEvent.toolCall({ id: `call-echo-${index}`, name: "echo", input: { text: `${index}` } }),
       ),
     ])
-    const final = Stream.fromIterable([
-      LLMEvent.stepFinish({ index: 0, reason: { normalized: "tool-calls" } }),
-      LLMEvent.finish({ reason: { normalized: "tool-calls" } }),
-    ])
+    const final = Stream.fromIterable([LLMEvent.finish({ reason: "tool-calls" })])
     yield* s.llm.push(
       Stream.concat(initial, Stream.fromEffect(Deferred.await(providerGate)).pipe(Stream.flatMap(() => final))),
     )
@@ -4836,7 +4800,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("A")
     yield* s.llm.push(TestLLM.stop(), TestLLM.stop(), TestLLM.stop())
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
     yield* stream.started
 
     yield* s.session.prompt({ sessionID, text: "B", delivery: "queue", resume: false })
@@ -4860,7 +4824,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("A")
     yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
     const stream = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID }).pipe(Effect.forkChild)
     yield* stream.started
 
     yield* s.sessionInbox.admit({
@@ -4880,7 +4844,7 @@ describe("SessionRunnerLLM", () => {
     yield* stream.release
 
     expect({ result: yield* Fiber.join(run), location: (yield* s.session.get(sessionID)).location }).toEqual({
-      result: SessionRunner.DrainResult.Moved({ stepped: true }),
+      result: SessionRunner.DrainResult.Moved({ at: { _tag: "BetweenTurns" } }),
       location,
     })
     expect(s.requests.map(userTexts)).toEqual([["A"], ["A"]])
@@ -4965,7 +4929,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(TestLLM.stop())
 
     const runner = yield* SessionRunner.Service
-    yield* runner.drain({ sessionID, force: false, promotable: "steer" })
+    yield* runner.drain({ sessionID, promotable: "steer" })
 
     expect(s.requests).toHaveLength(1)
     expect(userTexts(s.requests[0])).toEqual(["Steer now"])
@@ -4982,7 +4946,7 @@ describe("SessionRunnerLLM", () => {
     })
 
     const runner = yield* SessionRunner.Service
-    yield* runner.drain({ sessionID, force: false, promotable: "steer" })
+    yield* runner.drain({ sessionID, promotable: "steer" })
 
     // Control work is scope-independent between turns: the barrier is consumed
     // even though the drain never promotes queued input.
@@ -5003,7 +4967,7 @@ describe("SessionRunnerLLM", () => {
     })
 
     const runner = yield* SessionRunner.Service
-    yield* runner.drain({ sessionID, force: false, promotable: "steer" })
+    yield* runner.drain({ sessionID, promotable: "steer" })
 
     // Enqueue order holds: the queued prompt is next in line, so nothing runs.
     expect(s.requests).toHaveLength(0)
@@ -5529,7 +5493,7 @@ describe("SessionRunnerLLM", () => {
   scenario("adds session correlation headers to model requests", function* (s) {
     yield* s.runPrompt("Run correlated request")
 
-    expect(s.requests[0]?.headers).toEqual({
+    expect(s.requests[0]?.http?.headers).toEqual({
       "x-opencode-session-id": sessionID,
       "x-session-affinity": sessionID,
       "X-Session-Id": sessionID,
@@ -5551,7 +5515,7 @@ describe("SessionRunnerLLM", () => {
       .pipe(Effect.orDie)
     yield* s.runPrompt("Run child request")
 
-    expect(s.requests[0]?.headers).toMatchObject({
+    expect(s.requests[0]?.http?.headers).toMatchObject({
       "x-opencode-session-id": sessionID,
       "x-opencode-parent-session-id": parentID,
       "x-session-affinity": parentID,
@@ -5559,7 +5523,7 @@ describe("SessionRunnerLLM", () => {
       "x-parent-session-id": parentID,
       "x-opencode-session": parentID,
     })
-    expect(s.requests[0]?.promptCacheKey).toBe(parentID)
+    expect(s.requests[0]?.affinity).toBe(parentID)
   })
 
   scenario("runs different sessions concurrently", function* (s) {
@@ -5579,7 +5543,7 @@ describe("SessionRunnerLLM", () => {
     yield* stream.started
 
     expect(s.requests).toHaveLength(2)
-    expect(s.requests.map((request) => request.promptCacheKey)).toEqual([sessionID, otherSessionID])
+    expect(s.requests.map((request) => request.affinity)).toEqual([sessionID, otherSessionID])
     yield* stream.release
     yield* Fiber.join(first)
     yield* Fiber.join(second)
@@ -5604,7 +5568,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.session.resume(longSessionID)
     yield* s.session.resume(otherLongSessionID)
 
-    const keys = s.requests.map((request) => request.promptCacheKey)
+    const keys = s.requests.map((request) => request.affinity)
     expect(keys).toEqual([longSessionID.slice(4), otherLongSessionID.slice(4)])
     expect(keys.every((key) => typeof key === "string" && key.length === 64)).toBe(true)
     expect(keys[0]).not.toBe(keys[1])
@@ -5883,10 +5847,7 @@ describe("SessionRunnerLLM", () => {
     const registry = yield* Tool.Service
     yield* transformTools(registry, { permissionfail: permissionFail }, { codemode: false })
     yield* s.admit("Reject permission")
-    yield* s.llm.push(TestLLM.toolCall("call-permission", "permissionfail", {}), [
-      LLMEvent.stepStart({ index: 0 }),
-      LLMEvent.stepFinish({ index: 0, reason: { normalized: "stop" } }),
-    ])
+    yield* s.llm.push(TestLLM.toolCall("call-permission", "permissionfail", {}), [LLMEvent.finish({ reason: "stop" })])
 
     yield* s.resume
 
@@ -5953,7 +5914,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-before-failure", name: "echo", input: { text: "settle" } }),
       ),
     )
@@ -5983,10 +5943,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("Interrupt blocked tool")
     const tools = yield* s.blockTools()
     yield* s.llm.push(
-      TestLLM.hangAfter(
-        LLMEvent.stepStart({ index: 0 }),
-        LLMEvent.toolCall({ id: "call-before-interrupt", name: "echo", input: { text: "blocked" } }),
-      ),
+      TestLLM.hangAfter(LLMEvent.toolCall({ id: "call-before-interrupt", name: "echo", input: { text: "blocked" } })),
     )
 
     const run = yield* s.resume.pipe(Effect.forkChild)
@@ -6048,7 +6005,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.admit("Interrupt tool settlement")
     const tools = yield* s.blockTools()
     yield* s.llm.push([
-      LLMEvent.stepStart({ index: 0 }),
       LLMEvent.reasoningStart({ id: "r1" }),
       LLMEvent.reasoningDelta({ id: "r1", text: "Plan before tool" }),
       LLMEvent.reasoningEnd({ id: "r1", providerMetadata: { openai: { signature: "sig_tool_interrupt" } } }),
@@ -6058,8 +6014,7 @@ describe("SessionRunnerLLM", () => {
         input: { text: "blocked" },
         providerMetadata: { openai: { thoughtSignature: "tool_sig_1" } },
       }),
-      LLMEvent.stepFinish({ index: 0, reason: { normalized: "tool-calls" } }),
-      LLMEvent.finish({ reason: { normalized: "tool-calls" } }),
+      LLMEvent.finish({ reason: "tool-calls" }),
     ])
     const streamed = yield* s.bus.subscribe(SessionEvent.Step.Streamed).pipe(
       Stream.filter((event) => event.data.sessionID === sessionID),
@@ -6068,7 +6023,7 @@ describe("SessionRunnerLLM", () => {
     )
 
     const runner = yield* SessionRunner.Service
-    const run = yield* runner.drain({ sessionID, force: true }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.forkChild)
     yield* tools.started
     yield* Fiber.join(streamed)
     yield* Fiber.interrupt(run)
@@ -6124,7 +6079,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       Stream.concat(
         Stream.fromIterable([
-          LLMEvent.stepStart({ index: 0 }),
           LLMEvent.reasoningStart({ id: "r1" }),
           LLMEvent.reasoningDelta({ id: "r1", text: "Closed thought" }),
           LLMEvent.reasoningEnd({ id: "r1", providerMetadata: { openai: { signature: "sig_closed" } } }),
@@ -6142,7 +6096,7 @@ describe("SessionRunnerLLM", () => {
     )
 
     const runner = yield* SessionRunner.Service
-    const run = yield* runner.drain({ sessionID, force: true }).pipe(Effect.forkChild)
+    const run = yield* runner.drain({ sessionID, at: { _tag: "Fresh", forced: true } }).pipe(Effect.forkChild)
     yield* tools.started
     yield* Deferred.await(streamingSecond)
     yield* Fiber.interrupt(run)
@@ -6230,9 +6184,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("projects provider errors as terminal assistant step failures", function* (s) {
-    yield* s.llm.push(
-      TestLLM.failAfter(providerRejected({ message: "Provider unavailable" }), LLMEvent.stepStart({ index: 0 })),
-    )
+    yield* s.llm.push(TestLLM.failAfter(providerRejected({ message: "Provider unavailable" })))
 
     expect((yield* s.runPrompt("Fail durably").pipe(Effect.flip)).message).toBe("Provider unavailable")
 
@@ -6267,7 +6219,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.complete(
         {
-          reason: { normalized: "stop", raw: "end_turn" },
+          reason: "stop",
+          raw: "end_turn",
           providerMetadata: { openai: { responseId: "response-1", serviceTier: "priority" } },
         },
         LLMEvent.textStart({ id: "answer" }),
@@ -6294,7 +6247,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.complete(
         {
-          reason: { normalized: "content-filter", raw: "SAFETY" },
+          reason: "content-filter",
+          raw: "SAFETY",
           providerMetadata: {
             openai: {
               responseId: "response-blocked",
@@ -6337,7 +6291,7 @@ describe("SessionRunnerLLM", () => {
     const tools = yield* s.blockTools()
     yield* s.llm.push(
       TestLLM.complete(
-        { reason: { normalized: "content-filter" } },
+        { reason: "content-filter" },
         LLMEvent.toolCall({ id: "call-before-content-filter", name: "echo", input: { text: "settled" } }),
       ),
     )
@@ -6364,7 +6318,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         providerRejected({ message: "prompt too long", classification: "context-overflow" }),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "text-partial" }),
         LLMEvent.textDelta({ id: "text-partial", text: "Partial" }),
         LLMEvent.textEnd({ id: "text-partial" }),
@@ -6394,7 +6347,7 @@ describe("SessionRunnerLLM", () => {
   for (const failure of [providerUnavailable, websocketDisconnected]) {
     scenario(`bounds jittered exponential backoff before output for ${failure.name}`, function* (s) {
       yield* s.admit("Retry transport")
-      yield* s.llm.push(TestLLM.failAfter(failure(), LLMEvent.stepStart({ index: 0 })))
+      yield* s.llm.push(TestLLM.failAfter(failure()))
       yield* s.llm.push(
         Stream.fromEffect(Effect.sleep(400)).pipe(
           Stream.flatMap(() => Stream.fromIterable(TestLLM.text("Recovered", "retry-success"))),
@@ -6492,7 +6445,6 @@ describe("SessionRunnerLLM", () => {
       stream: () =>
         TestLLM.failAfter(
           providerUnavailable(),
-          LLMEvent.stepStart({ index: 0 }),
           LLMEvent.textStart({ id: "traced-partial" }),
           LLMEvent.textDelta({ id: "traced-partial", text: "Partial" }),
         ),
@@ -6525,11 +6477,7 @@ describe("SessionRunnerLLM", () => {
 
   scenario("retries an unknown finish before output", function* (s) {
     yield* s.admit("Retry unknown finish")
-    yield* s.llm.push([
-      LLMEvent.stepStart({ index: 0 }),
-      LLMEvent.stepFinish({ index: 0, reason: { normalized: "unknown" } }),
-      LLMEvent.finish({ reason: { normalized: "unknown" } }),
-    ])
+    yield* s.llm.push([LLMEvent.finish({ reason: "unknown" })])
     yield* s.llm.push(TestLLM.text("Recovered", "unknown-finish-success"))
 
     const scheduled = yield* subscribeRetries(s)
@@ -6592,10 +6540,7 @@ describe("SessionRunnerLLM", () => {
               LLMEvent.reasoningDelta({ id: "partial", text: "Partial" }),
               LLMEvent.reasoningEnd({ id: "partial" }),
             ]
-      yield* s.llm.push(
-        TestLLM.complete({ reason: { normalized: "length" } }, ...partial),
-        TestLLM.text("Finished", "finished"),
-      )
+      yield* s.llm.push(TestLLM.complete({ reason: "length" }, ...partial), TestLLM.text("Finished", "finished"))
 
       yield* s.runPrompt("Complete the response")
 
@@ -6626,7 +6571,7 @@ describe("SessionRunnerLLM", () => {
     s.currentModel = recoveryModel
     yield* s.llm.push(
       TestLLM.complete({
-        reason: { normalized: "length" },
+        reason: "length",
         usage: { inputTokens: 199_994, nonCachedInputTokens: 199_994, outputTokens: 0 },
       }),
       TestLLM.text("## Objective\n- summary", "summary"),
@@ -6662,7 +6607,7 @@ describe("SessionRunnerLLM", () => {
             ]
       const truncated = () =>
         TestLLM.complete(
-          { reason: { normalized: "length" } },
+          { reason: "length" },
           ...toolEvents,
           LLMEvent.textStart({ id: "partial" }),
           LLMEvent.textDelta({ id: "partial", text: "Partial" }),
@@ -6698,7 +6643,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "partial-rate-limit" }),
         LLMEvent.textDelta({ id: "partial-rate-limit", text: "Partial" }),
       ),
@@ -6732,12 +6676,10 @@ describe("SessionRunnerLLM", () => {
   scenario("retries an unknown finish cleanly after observable text when no tool ran", function* (s) {
     yield* s.admit("Continue unknown finish")
     yield* s.llm.push([
-      LLMEvent.stepStart({ index: 0 }),
       LLMEvent.textStart({ id: "unknown-partial" }),
       LLMEvent.textDelta({ id: "unknown-partial", text: "Partial" }),
       LLMEvent.textEnd({ id: "unknown-partial" }),
-      LLMEvent.stepFinish({ index: 0, reason: { normalized: "unknown" } }),
-      LLMEvent.finish({ reason: { normalized: "unknown" } }),
+      LLMEvent.finish({ reason: "unknown" }),
     ])
     yield* s.llm.push(TestLLM.text("Recovered", "unknown-continuation"))
 
@@ -6763,7 +6705,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         rateLimited(5_000),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "rate-limited-partial" }),
         LLMEvent.textDelta({ id: "rate-limited-partial", text: "Partial" }),
       ),
@@ -6796,7 +6737,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "unknown-failure-partial" }),
         LLMEvent.textDelta({ id: "unknown-failure-partial", text: "Partial" }),
       ),
@@ -6825,7 +6765,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         incompleteStream(),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.reasoningStart({ id: "partial-reasoning" }),
         LLMEvent.reasoningDelta({ id: "partial-reasoning", text: "Partial thought" }),
       ),
@@ -6854,7 +6793,6 @@ describe("SessionRunnerLLM", () => {
       yield* s.llm.push(
         TestLLM.failAfter(
           failure(),
-          LLMEvent.stepStart({ index: 0 }),
           LLMEvent.reasoningStart({
             id: "disconnected-reasoning",
             providerMetadata: {
@@ -6895,7 +6833,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         incompleteStream(),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-before-close", name: "echo", input: { text: "settled" } }),
       ),
     )
@@ -6922,7 +6859,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         incompleteStream(),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-defect-before-close", name: "defect", input: {} }),
       ),
     )
@@ -6955,7 +6891,6 @@ describe("SessionRunnerLLM", () => {
       const failure = incompleteStream()
       const partial = TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "mixed-partial" }),
         LLMEvent.textDelta({ id: "mixed-partial", text: "Partial" }),
       )
@@ -6992,7 +6927,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.always(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.textStart({ id: "partial-exhaustion" }),
         LLMEvent.textDelta({ id: "partial-exhaustion", text: "Partial" }),
       ),
@@ -7292,7 +7226,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolInputStart({ id: "call-malformed", name: "echo" }),
         LLMEvent.toolInputDelta({ id: "call-malformed", name: "echo", text: '{"text":"partial' }),
       ),
@@ -7323,7 +7256,7 @@ describe("SessionRunnerLLM", () => {
   scenario("settles unfinished tool input after an output limit", function* (s) {
     yield* s.llm.push(
       TestLLM.complete(
-        { reason: { normalized: "length" } },
+        { reason: "length" },
         LLMEvent.toolInputStart({ id: "call-empty", name: "echo" }),
         LLMEvent.toolInputStart({ id: "call-incomplete", name: "echo" }),
         LLMEvent.toolInputDelta({ id: "call-incomplete", name: "echo", text: '{"text":"partial' }),
@@ -7384,7 +7317,7 @@ describe("SessionRunnerLLM", () => {
       ].join("\n")
       yield* s.llm.push(
         TestLLM.complete(
-          { reason: { normalized: finish } },
+          { reason: finish },
           LLMEvent.toolInputStart({ id: "call-malformed", name: "echo" }),
           LLMEvent.toolInputDelta({ id: "call-malformed", name: "echo", text: raw }),
           LLMEvent.toolInputEnd({ id: "call-malformed", name: "echo" }),
@@ -7548,7 +7481,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolInputStart({ id: "call-hosted", name: "web_search", providerExecuted: true }),
         LLMEvent.toolInputDelta({ id: "call-hosted", name: "web_search", text: '{"query":"partial' }),
       ),
@@ -7570,7 +7502,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolInputError({
           id: "call-malformed",
           name: "echo",
@@ -7641,7 +7572,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         providerRejected({ message: "Provider unavailable" }),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-before-provider-error", name: "echo", input: { text: "settled" } }),
       ),
     )
@@ -7667,7 +7597,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         providerRejected({ message: "Provider unavailable" }),
-        LLMEvent.stepStart({ index: 0 }),
         hostedCall("call-hosted-provider-error", "effect"),
       ),
     )
@@ -7693,7 +7622,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         providerRejected({ message: "Provider unavailable" }),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-defect-provider-error", name: "defect", input: {} }),
       ),
     )
@@ -7724,7 +7652,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       TestLLM.failAfter(
         providerRejected({ message: "Provider unavailable" }),
-        LLMEvent.stepStart({ index: 0 }),
         LLMEvent.toolCall({ id: "call-store-provider-error", name: "storefail", input: {} }),
       ),
     )
@@ -7740,7 +7667,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("durably fails a hosted tool left unresolved at normal provider EOF", function* (s) {
-    yield* s.llm.push([LLMEvent.stepStart({ index: 0 }), hostedCall("call-hosted-eof", "effect")])
+    yield* s.llm.push([hostedCall("call-hosted-eof", "effect")])
 
     expect((yield* s.runPrompt("Fail hosted tool at EOF").pipe(Effect.flip)).message).toBe(
       "Provider did not return a tool result",
@@ -7792,7 +7719,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.push(
       Stream.concat(
         Stream.fromIterable([
-          LLMEvent.stepStart({ index: 0 }),
           LLMEvent.toolCall({ id: "call-local-raw-failure", name: "defect", input: {} }),
           hostedCall("call-hosted-raw-failure-pair", "effect"),
         ]),
@@ -7824,10 +7750,7 @@ describe("SessionRunnerLLM", () => {
     // Non-retryable so the step settles terminally instead of continuing after tool output.
     const failure = invalidRequest()
     yield* s.llm.push(
-      Stream.concat(
-        Stream.fromIterable([LLMEvent.stepStart({ index: 0 }), hostedCall("call-hosted-raw-failure", "effect")]),
-        Stream.fail(failure),
-      ),
+      Stream.concat(Stream.fromIterable([hostedCall("call-hosted-raw-failure", "effect")]), Stream.fail(failure)),
     )
 
     expect(yield* s.runPrompt("Fail hosted tool on raw failure").pipe(Effect.flip)).toBe(failure)
@@ -7853,11 +7776,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("rejects a second text start before the open fragment ends", function* (s) {
-    yield* s.llm.push([
-      LLMEvent.stepStart({ index: 0 }),
-      LLMEvent.textStart({ id: "text-1" }),
-      LLMEvent.textStart({ id: "text-2" }),
-    ])
+    yield* s.llm.push([LLMEvent.textStart({ id: "text-1" }), LLMEvent.textStart({ id: "text-2" })])
 
     const defect = yield* s.runPrompt("Two blocks").pipe(Effect.catchDefect(Effect.succeed))
     expect(defect).toBeInstanceOf(Error)
