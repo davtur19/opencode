@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ai, LanguageModel, StreamEvent } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -38,7 +38,7 @@ const it = testEffect(
 )
 
 const model = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
+  LanguageModel.make({ id: "test-model", provider: "test", api: OpenAIChat.api }),
   {
     capabilities: { tools: true, input: ["text"], output: ["text"] },
     limit: { context: 100_000, output: 1_000 },
@@ -54,14 +54,14 @@ const model = SessionRunnerModel.resolved(
 
 const input = { query: "same" }
 const triple = TestLLM.toolCalls(
-  LLMEvent.toolCall({ id: "call-1", name: "test", input }),
-  LLMEvent.toolCall({ id: "call-2", name: "test", input }),
-  LLMEvent.toolCall({ id: "call-3", name: "test", input }),
+  StreamEvent.toolCall({ id: "call-1", name: "test", input }),
+  StreamEvent.toolCall({ id: "call-2", name: "test", input }),
+  StreamEvent.toolCall({ id: "call-3", name: "test", input }),
 )
-const single = TestLLM.toolCalls(LLMEvent.toolCall({ id: "call-4", name: "test", input }))
+const single = TestLLM.toolCalls(StreamEvent.toolCall({ id: "call-4", name: "test", input }))
 const pair = TestLLM.toolCalls(
-  LLMEvent.toolCall({ id: "call-1", name: "test", input }),
-  LLMEvent.toolCall({ id: "call-2", name: "test", input }),
+  StreamEvent.toolCall({ id: "call-1", name: "test", input }),
+  StreamEvent.toolCall({ id: "call-2", name: "test", input }),
 )
 
 const setup = Effect.fn("setup")(function* (overrides: Partial<Permission.Interface>) {
@@ -109,6 +109,7 @@ const setup = Effect.fn("setup")(function* (overrides: Partial<Permission.Interf
         recoverContinuation: true,
         recoverOverflow: Effect.succeed(false),
         stall: { lastEventAt: undefined, attemptStartedAt: undefined },
+        recoverSignature: Effect.succeed(false),
       })
       .pipe(Effect.exit)
   return { db, llm, run }
