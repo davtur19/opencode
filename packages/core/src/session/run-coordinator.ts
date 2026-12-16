@@ -10,6 +10,8 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly active: Effect.Effect<ReadonlySet<Key>>
   /** Snapshots keys genuinely draining: owned and not stopping. Settlement windows are excluded. */
   readonly draining: Effect.Effect<ReadonlySet<Key>>
+  /** Snapshots non-stopping keys, including their settlement window until the settled hook completes. */
+  readonly activeNonStopping: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
   /**
@@ -133,8 +135,10 @@ export const make = <Key, E, Reason = never>(options: {
       Effect.suspend(() => {
         const execution = executions.get(key)
         if (execution !== undefined) {
-          // A stopping execution refuses joiners: wait out its cleanup, then run fresh.
-          if (execution.stopping)
+          // A stopping execution refuses joiners, and so does one whose drains already ended: its settled hook has
+          // decided and reported its outcome without this caller's work. Wait it out, then run fresh, joining the
+          // successor a late doorbell starts.
+          if (execution.stopping || execution.owner === undefined)
             return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key, runOptions)))
           return Deferred.await(execution.done)
         }
@@ -194,9 +198,17 @@ export const make = <Key, E, Reason = never>(options: {
         ),
     )
 
+    const activeNonStopping = Effect.sync(
+      () =>
+        new Set(
+          [...executions.entries()].flatMap(([key, execution]) => (execution.stopping ? [] : [key])),
+        ),
+    )
+
     return {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
+      activeNonStopping,
       isActive,
       run,
       wake,

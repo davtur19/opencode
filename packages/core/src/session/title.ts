@@ -2,7 +2,6 @@ export * as SessionTitle from "./title.js"
 
 import { isDeepStrictEqual } from "node:util"
 import { AI, Message, SystemPart } from "@opencode/ai/effect"
-import { Api } from "@opencode/ai/internal"
 import type { SessionTitle } from "@opencode/plugin/effect/session"
 import type { Agent } from "@opencode/schema/agent"
 import { Context, Data, DateTime, Effect, Layer, Stream } from "effect"
@@ -106,12 +105,12 @@ export const layer = Layer.effect(
             })
           : Effect.void,
       )
-      const metadataKey = Api.record(input.prepared.request.model.api).metadataKey ?? input.prepared.request.model.provider
+      const metadataKey = input.prepared.request.model.api.metadataKey ?? input.prepared.request.model.provider
       yield* llm.stream(input.prepared.request, input.prepared.options).pipe(
         Stream.runForEach((event) => {
           // Responses can classify a text block only when it ends; filter after the stream completes.
           if (event.type === "text-start" || event.type === "text-delta" || event.type === "text-end") {
-            const phase = event.providerMetadata?.[metadataKey]?.phase
+            const phase = event.native?.[metadataKey]?.phase
             if (phase === "commentary") commentary.add(event.id)
             if (phase === "final_answer" || phase === null) commentary.delete(event.id)
           }

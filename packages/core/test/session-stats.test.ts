@@ -480,6 +480,76 @@ describe("SessionStats", () => {
       expect(yield* read()).toBeUndefined()
     }),
   )
+
+  it.effect("never returns negative token counters from stored messages", () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: AbsolutePath.make("/stats"), name: "stats", sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({ id: sessionID, project_id: projectID, slug: "root", directory: "/stats", version: "test" })
+        .run()
+        .pipe(Effect.orDie)
+      const created = Date.UTC(2026, 0, 2, 10)
+      yield* db
+        .insert(SessionMessageTable)
+        .values([
+          messageRow(sessionID, 1, assistant("msg_stats_valid", created, [])),
+          messageRow(
+            sessionID,
+            2,
+            SessionMessage.Assistant.make({
+              ...assistant("msg_stats_negative", created + 1_000, []),
+              tokens: { input: 100, output: -1, reasoning: 2, cache: { read: -3, write: 0 } },
+            }),
+          ),
+        ])
+        .run()
+        .pipe(Effect.orDie)
+
+      const stats = yield* SessionStats.get({
+        from: Date.UTC(2026, 0, 1),
+        to: Date.UTC(2026, 1, 1),
+        timezone: "UTC",
+        tools: "none",
+      })
+      const expected = { input: 110, output: 5, reasoning: 4, cache: { read: 4, write: 1 } }
+      expect(stats.tokens).toEqual(expected)
+      expect(stats.models.map((model) => model.tokens)).toEqual([expected])
+    }),
+  )
+
+  it.effect("treats an empty projectID like an omitted project", () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: projectID, worktree: AbsolutePath.make("/stats"), name: "stats", sandboxes: [] })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(SessionTable)
+        .values({ id: sessionID, project_id: projectID, slug: "root", directory: "/stats", version: "test" })
+        .run()
+        .pipe(Effect.orDie)
+      const created = Date.UTC(2026, 0, 2, 10)
+      const to = Date.UTC(2026, 1, 1)
+      yield* db
+        .insert(SessionMessageTable)
+        .values(messageRow(sessionID, 1, assistant("msg_stats_empty_project", created, [])))
+        .run()
+        .pipe(Effect.orDie)
+
+      const omitted = yield* SessionStats.get({ to })
+      const empty = yield* SessionStats.get({ projectID: Project.ID.make(""), to })
+      expect(empty.sessions).toBe(1)
+      expect(empty).toEqual(omitted)
+    }),
+  )
 })
 
 function assistant(

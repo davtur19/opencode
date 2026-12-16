@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { ai, LanguageModel, StreamEvent } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { ai, StreamEvent } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -26,6 +26,7 @@ import { eq } from "drizzle-orm"
 import { Effect, Exit, Layer } from "effect"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
+import { languageModel } from "../../ai/test/lib/model"
 
 const it = testEffect(
   Layer.merge(
@@ -33,12 +34,16 @@ const it = testEffect(
       LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node, ToolOutput.node]),
       [Bus.node.replace(Bus.configured({ persist: true }))],
     ),
-    TestLLM.testLayer(),
+    TestLLM.layer(),
   ),
 )
 
 const model = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "test-model", provider: "test", api: OpenAIChat.api }),
+  languageModel({
+    id: "test-model",
+    provider: "test",
+    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+  }),
   {
     capabilities: { tools: true, input: ["text"], output: ["text"] },
     limit: { context: 100_000, output: 1_000 },
@@ -133,7 +138,7 @@ it.effect("warns when a tool call repeats with identical input a third time", ()
     const result = yield* run(assistantMessageID, () => executions++)
     expect(Exit.isSuccess(result)).toBe(true)
     if (Exit.isSuccess(result))
-      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true }))
+      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true, cache: { started: 0, ttl: undefined } }))
     expect(executions).toBe(2)
     expect(checks).toBe(1)
     const [message] = yield* SessionHistory.withParts(
@@ -176,7 +181,7 @@ it.effect("stops the turn when the loop repeats after the warning", () =>
     const second = yield* run(assistantMessageID, () => executions++)
     expect(Exit.isSuccess(second)).toBe(true)
     if (Exit.isSuccess(second))
-      expect(second.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: false }))
+      expect(second.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: false, cache: { started: 0, ttl: undefined } }))
     expect(executions).toBe(2)
     expect(checks).toBe(2)
     const [message] = yield* SessionHistory.withParts(
@@ -212,7 +217,7 @@ it.effect("executes the repeated call when the doom_loop rule allows", () =>
     const result = yield* run(assistantMessageID, () => executions++)
     expect(Exit.isSuccess(result)).toBe(true)
     if (Exit.isSuccess(result))
-      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true }))
+      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true, cache: { started: 0, ttl: undefined } }))
     expect(executions).toBe(3)
     expect(checks).toBe(1)
   }),
@@ -233,7 +238,7 @@ it.effect("leaves permissions untouched below the repeat threshold", () =>
     const result = yield* run(assistantMessageID, () => executions++)
     expect(Exit.isSuccess(result)).toBe(true)
     if (Exit.isSuccess(result))
-      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true }))
+      expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: true, cache: { started: 0, ttl: undefined } }))
     expect(executions).toBe(2)
     expect(checks).toBe(0)
   }),
