@@ -40,12 +40,36 @@ const certificate = new AIError({
     code: "DEPTH_ZERO_SELF_SIGNED_CERT",
   }),
 })
+const overloaded = new AIError({
+  reason: new AIError.Provider({
+    message: "overloaded",
+    problem: "internal",
+    retryAfterMs: 60_000,
+    http: new HttpContext({
+      url: "https://api.mistral.ai/v1/chat/completions",
+      status: 520,
+      headers: {},
+    }),
+  }),
+})
+const throttled = new AIError({
+  reason: new AIError.RateLimit({
+    message: "slow down",
+    retryAfterMs: 60_000,
+    http: new HttpContext({
+      url: "https://api.mistral.ai/v1/chat/completions",
+      status: 429,
+      headers: {},
+    }),
+  }),
+})
 
-const input = (cause: AIError) => ({
+const input = (cause: AIError, api?: string) => ({
   cause,
   error: toSessionError(cause),
   agent: Agent.ID.make("build"),
   model: Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }),
+  ...(api === undefined ? {} : { api }),
   hook: () => Effect.void,
   retry: cause.isRetryable,
 })
@@ -113,6 +137,35 @@ describe("SessionRunnerRetry.policy", () => {
       const results: boolean[] = []
       for (let i = 0; i < 11; i++) results.push((yield* policy(input(internal))).retry)
       expect(results).toEqual([...Array(10).fill(true), false])
+    }),
+  )
+
+  it.effect("caps a Mistral 5xx retry-after for the first two retries and honours it from the third", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const delays: number[] = []
+      for (let i = 0; i < 3; i++) {
+        const decision = yield* policy(input(overloaded, "mistral-chat"))
+        if (!decision.retry) throw new Error("expected a retry")
+        delays.push(decision.delay)
+      }
+      expect(delays).toEqual([5_000, 5_000, 60_000])
+    }),
+  )
+
+  it.effect("keeps Mistral rate limits on the provider's delay", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const decision = yield* policy(input(throttled, "mistral-chat"))
+      expect(decision).toMatchObject({ retry: true, delay: 60_000 })
+    }),
+  )
+
+  it.effect("leaves other APIs on the provider's delay", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      const decision = yield* policy(input(overloaded, "openai-chat"))
+      expect(decision).toMatchObject({ retry: true, delay: 60_000 })
     }),
   )
 })

@@ -937,15 +937,50 @@ impl MistralParserState {
             return Ok(Vec::new());
         }
         self.finalized = true;
-        let Some(mut finish) = self.finish.take() else {
-            return Err(AiError::new(
-                AiErrorReason::Provider {
-                    problem: ProviderProblem::IncompleteStream,
-                    retry_after: None,
-                },
-                "Mistral Chat stream ended without finish_reason",
-            ));
+        let mut finish = match self.finish.take() {
+            Some(finish) => finish,
+            None => {
+                // Mistral can close an SSE connection after a complete tool call without sending
+                // `finish_reason`. Close that shape as `tool_calls`; partial arguments, a nameless
+                // call, text-only truncation and malformed frames still fail.
+                let repairable = self.pending_tools.is_empty()
+                    && !self.tools.is_empty()
+                    && self.tools.values().all(|tool| {
+                        !tool.arguments.trim().is_empty()
+                            && matches!(serde_json::from_str::<Value>(&tool.arguments), Ok(Value::Object(_)))
+                    });
+                if !repairable {
+                    return Err(AiError::new(
+                        AiErrorReason::Provider {
+                            problem: ProviderProblem::IncompleteStream,
+                            retry_after: None,
+                        },
+                        "Mistral Chat stream ended without finish_reason",
+                    ));
+                }
+                FinishDetails::new(FinishReason::ToolCalls).with_raw("tool_calls")
+            }
         };
+        // A synthetic tool-call finish has not passed through `step`, so close any tools still active.
+        if finish.reason == FinishReason::ToolCalls {
+            for (_, tool) in std::mem::take(&mut self.tools) {
+                self.completed_tools
+                    .push(StreamEvent::ToolInputEnd(ToolInputEndEvent {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        namespace: None,
+                        native: None,
+                    }));
+                self.completed_tools.push(tool_call_from_json_text(
+                    tool.id,
+                    tool.name,
+                    None,
+                    tool.arguments,
+                    None,
+                    None,
+                ));
+            }
+        }
         let mut events = Vec::new();
         self.close_active(&mut events);
         let tool_events = std::mem::take(&mut self.completed_tools);
@@ -1098,5 +1133,36 @@ mod tests {
             })
             .expect("tool call");
         assert_eq!(id, hash_mistral_tool_id("generated:0"));
+    }
+
+    #[test]
+    fn repairs_complete_tool_call_without_finish_reason() {
+        let mut state = MistralParserState::default();
+        let raw = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"Ab12Cd34E","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]}}]});
+        state.step(&raw, &raw.to_string()).unwrap();
+        let events = state.finalize().unwrap();
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::ToolCall(c) if c.name == "lookup")));
+        let finish = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Finish(f) => Some(f),
+                _ => None,
+            })
+            .expect("finish");
+        assert_eq!(finish.finish.reason, FinishReason::ToolCalls);
+        assert_eq!(finish.finish.raw.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn rejects_incomplete_tool_calls_without_finish_reason() {
+        for raw in [
+            serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"Ab12Cd34E","function":{"arguments":"{\"city\":\"Paris\"}"}}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"Ab12Cd34E","function":{"name":"lookup","arguments":"{\"city\":"}}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"Ab12Cd34E","function":{"name":"lookup","arguments":""}}]}}]}),
+        ] {
+            let mut state = MistralParserState::default();
+            state.step(&raw, &raw.to_string()).unwrap();
+            assert!(state.finalize().is_err());
+        }
     }
 }

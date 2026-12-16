@@ -17,6 +17,8 @@ interface Input {
   readonly error: SessionError.Error
   readonly agent: Agent.ID
   readonly model: Model.Ref
+  /** The API that produced the failure; keeps provider-specific retry policy scoped to its wire. */
+  readonly api?: string
   readonly hook: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
   readonly retry: boolean
 }
@@ -27,6 +29,19 @@ export interface Decision {
   readonly delay: number
 }
 
+// Mistral and Cloudflare can put a full minute in a 520 Retry-After even though the failure is
+// transient. The first two retries wait at most this long; later retries keep the provider's
+// delay so an outage spreads the attempts instead of burning them. A 429 is always honoured.
+const MISTRAL_RETRY_DELAY_CAP_MS = 5_000
+
+const capDelay = (delay: number, input: Input, attempt: number) =>
+  input.api === "mistral-chat" &&
+  attempt <= 3 &&
+  input.cause.reason._tag !== "RateLimit" &&
+  input.cause.status !== 429
+    ? Math.min(delay, MISTRAL_RETRY_DELAY_CAP_MS)
+    : delay
+
 export const policy = (sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
     const decide = yield* ModelRetry.policy
@@ -34,21 +49,22 @@ export const policy = (sessionID: SessionSchema.ID) =>
       Effect.gen(function* () {
         const next = yield* decide(input)
         if (!next) return { retry: false as const }
+        const delay = capDelay(next.delay, input, next.attempt)
         const event: PluginHooks.Domains["session"]["retry"] = {
           sessionID,
           agent: input.agent,
           model: input.model,
           error: input.error,
           attempt: next.attempt,
-          decision: next.retry ? { retry: true, delay: next.delay } : { retry: false },
+          decision: next.retry ? { retry: true, delay } : { retry: false },
         }
         yield* input.hook(event)
         if (!event.decision.retry) return event.decision
         const normalized =
           Number.isFinite(event.decision.delay) && event.decision.delay >= 0
             ? Math.ceil(event.decision.delay)
-            : next.delay
-        return { retry: true as const, attempt: next.attempt, delay: normalized }
+            : delay
+        return { retry: true as const, attempt: next.attempt, delay: capDelay(normalized, input, next.attempt) }
       })
   })
 

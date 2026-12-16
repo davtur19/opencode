@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { Api } from "../api.js"
 import { Framing } from "../route/framing.js"
 import { Protocol } from "../route/protocol.js"
@@ -696,8 +696,39 @@ const step = Effect.fnUntraced(function* (state: ParserState, event: MistralEven
   ] as const
 })
 
-const finishEvents = Effect.fnUntraced(function* (state: ParserState) {
-  if (!state.finish)
+// Mistral can close an SSE connection after a complete tool call without sending `finish_reason`
+// or `[DONE]`. Closing that shape as `tool-calls` lets the normal tool path continue; partial
+// arguments, a nameless call, text-only truncation and malformed frames still fail.
+const decodeToolInput = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+const repairFinish = Effect.fnUntraced(function* (state: ParserState) {
+  if (state.finish !== undefined || Object.keys(state.pendingTools).length > 0) return undefined
+  if (Object.keys(state.tools).length === 0) return undefined
+  if (
+    Object.values(state.tools).some((tool) => {
+      if (tool === undefined || tool.input.trim() === "") return true
+      const input = Option.getOrUndefined(decodeToolInput(tool.input))
+      return typeof input !== "object" || input === null || Array.isArray(input)
+    })
+  )
+    return undefined
+  const finished = yield* ToolStream.finishAll(ADAPTER, state.tools)
+  // `finishAll` turns malformed local arguments into a tool-input-error; leave those to fail.
+  if (finished.events.some((event) => event.type === "tool-input-error")) return undefined
+  return {
+    state: {
+      ...state,
+      tools: finished.tools,
+      completedTools: [...state.completedTools, ...finished.events],
+    },
+    finish: { reason: "tool-calls" as const, raw: "tool_calls" },
+  }
+})
+
+const finishEvents = Effect.fnUntraced(function* (initial: ParserState) {
+  const repaired = yield* repairFinish(initial)
+  const state = repaired?.state ?? initial
+  const finish = repaired?.finish ?? state.finish
+  if (finish === undefined)
     return yield* new AIError({
       reason: new AIError.Provider({
         message: "Mistral Chat stream ended without finish_reason",
@@ -709,10 +740,10 @@ const finishEvents = Effect.fnUntraced(function* (state: ParserState) {
   const lifecycle = closed.completedTools.length > 0 ? Lifecycle.start(closed.lifecycle) : closed.lifecycle
   events.push(...closed.completedTools)
   const reason =
-    state.finish.reason === "stop" && closed.completedTools.some((event) => event.type === "tool-call")
+    finish.reason === "stop" && closed.completedTools.some((event) => event.type === "tool-call")
       ? "tool-calls"
-      : state.finish.reason
-  Lifecycle.finish(lifecycle, events, { ...state.finish, reason, usage: closed.usage })
+      : finish.reason
+  Lifecycle.finish(lifecycle, events, { ...finish, reason, usage: closed.usage })
   return events
 })
 

@@ -85,6 +85,19 @@ const STALL_CHECK_INTERVAL_MS = 5 * 1000
 // reasoning models can legitimately stay quiet for minutes. Generous, but finite, so a dead
 // provider still fails the attempt instead of idling until the transport's idle timeout.
 const TTFT_TIMEOUT_MS = 10 * 60 * 1000
+// Mistral Vibe answers with large contexts and can take a while before its first token, but a
+// dead request should not hold a step for ten minutes. These match the Vibe adapter's watchdog;
+// they stay scoped to the Mistral wire so other providers keep the broader budget above.
+const MISTRAL_TTFT_TIMEOUT_MS = 90 * 1000
+const MISTRAL_STALL_TIMEOUT_MS = 180 * 1000
+// A tool (often an MCP server) that never returns is a different hang: no step event covers it.
+// Builds and test suites are legitimately silent for a long time, so this window is generous.
+const MISTRAL_TOOL_GAP_TIMEOUT_MS = 10 * 60 * 1000
+const stallLimit = (mistral: boolean, pending: boolean, sawEvent: boolean) => {
+  if (pending) return MISTRAL_TOOL_GAP_TIMEOUT_MS
+  if (mistral) return sawEvent ? MISTRAL_STALL_TIMEOUT_MS : MISTRAL_TTFT_TIMEOUT_MS
+  return sawEvent ? STALL_TIMEOUT_MS : TTFT_TIMEOUT_MS
+}
 const doomLoopWarning = (name: string) =>
   `Doom loop detected: the same ${name} tool call was repeated with identical input. Do not repeat it — change your approach, arguments, or use a different tool. The turn continues after this warning.`
 
@@ -273,21 +286,26 @@ export const make = Effect.gen(function* () {
 
     // The fork's stall watchdog: a provider stream that goes silent — no events, no error —
     // never fails on its own, so the step hangs until the user stops it. Silence while a tool
-    // call is pending is a long local or hosted execution idling the stream by design, and does
-    // not count. The failure shares the incomplete-stream classification, so recovery reuses the
-    // established retry and continuation paths instead of the fork's TransientTurnError.
+    // call is pending is a long local or hosted execution idling the stream by design: other
+    // wires skip it, while Mistral gives it the longer tool-gap budget. The failure shares the
+    // incomplete-stream classification, so recovery reuses the established retry and continuation
+    // paths instead of the fork's TransientTurnError.
+    const mistral = input.model.model.api.name === "mistral-chat"
     const watchdog = Effect.gen(function* () {
       while (true) {
         yield* Effect.sleep(STALL_CHECK_INTERVAL_MS)
-        if (publisher.hasPendingTools()) continue
+        const pending = publisher.hasPendingTools()
+        // Other wires leave a running tool alone; it owns its own progress and timeout.
+        if (pending && !mistral) continue
         // No event in this attempt yet: silence counts from the attempt start against the slower
         // TTFT budget. Once any event has arrived (in this or an earlier attempt), silence counts
         // from the last event against the tight stall budget, which also keeps a retry whose
-        // predecessor went silent from paying the attempt budget again.
+        // predecessor went silent from paying the attempt budget again. A pending tool on the
+        // Mistral wire uses the longer tool-gap budget instead.
         const sawEvent = input.stall.lastEventAt !== undefined
         const base = input.stall.lastEventAt ?? input.stall.attemptStartedAt
         if (base === undefined) continue
-        if ((yield* Clock.currentTimeMillis) - base >= (sawEvent ? STALL_TIMEOUT_MS : TTFT_TIMEOUT_MS))
+        if ((yield* Clock.currentTimeMillis) - base >= stallLimit(mistral, pending, sawEvent))
           return yield* new AIError({
             reason: new AIError.Provider({
               message: "The provider response went silent without completing.",

@@ -427,6 +427,7 @@ const layer = Layer.effect(
                 error,
                 agent: loaded.agent.id,
                 model: loaded.model.ref,
+                api: loaded.model.model.api.name,
                 hook: prepared.retry,
                 retry: proposed,
               }),

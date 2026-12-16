@@ -8,7 +8,7 @@ import { MistralChat } from "../../src/protocols/mistral-chat.js"
 import { compileRequest } from "../../src/route/client.js"
 import { it } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
-import { sseEvents } from "../lib/sse.js"
+import { sseEvents, sseRaw } from "../lib/sse.js"
 import { generateResponse } from "../lib/response.js"
 import { languageModel } from "../lib/model.js"
 
@@ -511,6 +511,69 @@ describe("Mistral Chat", () => {
       expect(response.finish).toEqual({ reason: "tool-calls", raw: "stop" })
       expect(response.toolCalls).toMatchObject([{ name: "lookup", input: { city: "Paris" } }])
       expect(response.events.filter((event) => event.type === "tool-call")).toHaveLength(1)
+    }),
+  )
+
+  it.effect("closes a complete tool call when Mistral ends without a finish reason", () =>
+    Effect.gen(function* () {
+      const toolCall = chunk({
+        tool_calls: [
+          { index: 0, id: "Ab12Cd34E", function: { name: "lookup", arguments: '{"city":"Paris"}' } },
+        ],
+      })
+      for (const body of [sseEvents(toolCall), sseRaw(`data: ${JSON.stringify(toolCall)}`)]) {
+        const response = yield* generateResponse(request).pipe(Effect.provide(fixedResponse(body)))
+        expect(response.finish).toEqual({ reason: "tool-calls", raw: "tool_calls" })
+        expect(response.toolCalls).toMatchObject([{ name: "lookup", input: { city: "Paris" } }])
+      }
+    }),
+  )
+
+  it.effect("still rejects an incomplete tool call when Mistral ends without a finish reason", () =>
+    Effect.gen(function* () {
+      const missingName = yield* generateResponse(request).pipe(
+        Effect.provide(
+          fixedResponse(
+            sseEvents(
+              chunk({
+                tool_calls: [{ index: 0, id: "Ab12Cd34E", function: { arguments: '{"city":"Paris"}' } }],
+              }),
+            ),
+          ),
+        ),
+        Effect.flip,
+      )
+      expect(missingName.message).toContain("without finish_reason")
+
+      const partial = yield* generateResponse(request).pipe(
+        Effect.provide(
+          fixedResponse(
+            sseRaw(
+              `data: ${JSON.stringify(
+                chunk({
+                  tool_calls: [{ index: 0, id: "Ab12Cd34E", function: { name: "lookup", arguments: '{"city":' } }],
+                }),
+              )}`,
+            ),
+          ),
+        ),
+        Effect.flip,
+      )
+      expect(partial.message).toContain("without finish_reason")
+
+      const empty = yield* generateResponse(request).pipe(
+        Effect.provide(
+          fixedResponse(
+            sseEvents(
+              chunk({
+                tool_calls: [{ index: 0, id: "Ab12Cd34E", function: { name: "lookup", arguments: "" } }],
+              }),
+            ),
+          ),
+        ),
+        Effect.flip,
+      )
+      expect(empty.message).toContain("without finish_reason")
     }),
   )
 

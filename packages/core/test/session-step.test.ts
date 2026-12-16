@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import { ai, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
+import { Mistral } from "@opencode/ai/providers/mistral"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -26,6 +27,7 @@ import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { asc, eq } from "drizzle-orm"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option } from "effect"
+import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { languageModel } from "../../ai/test/lib/model"
@@ -947,3 +949,71 @@ for (const finish of ["stop", "content-filter"] as const) {
       }),
   )
 }
+
+it.effect("fails a silent Mistral first token after 90 seconds", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const llm = yield* TestLLM.Test
+    const sessionID = Session.ID.create()
+    const assistantMessageID = SessionMessage.ID.create()
+    const steps = yield* SessionStep.make.pipe(
+      Effect.provide(
+        Layer.mock(Snapshot.Service)({
+          capture: () => Effect.succeed(undefined),
+          files: () => Effect.succeed([]),
+        }),
+      ),
+    )
+    yield* db
+      .insert(ProjectTable)
+      .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+      .run()
+    yield* db
+      .insert(SessionTable)
+      .values({ id: sessionID, project_id: Project.ID.global, slug: "mute", directory: "/project", version: "test" })
+      .run()
+    const model = SessionRunnerModel.resolved(
+      Mistral.mistral({ apiKey: "fixture" }).model("mistral-large-latest"),
+      {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        limit: { context: 100_000, output: 1_000 },
+        cost: [
+          {
+            input: Money.USDPerMillionTokens.make(1),
+            output: Money.USDPerMillionTokens.make(2),
+            cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0) },
+          },
+        ],
+      },
+    )
+    yield* llm.push(TestLLM.hangAfter())
+    const fiber = yield* steps
+      .attempt({
+        isLocationClosed: () => false,
+        sessionID,
+        assistantMessageID,
+        agent: Agent.defaultID,
+        model,
+        prepared: {
+          retry: () => Effect.void,
+          request: ai.request({ model: model.model, prompt: "Hang" }),
+          options: {},
+          executeTool: () => Effect.die("no tools"),
+        },
+        retry: () => Effect.succeed({ retry: false }),
+        recoverContinuation: false,
+        recoverOverflow: Effect.succeed(false),
+        stall: { lastEventAt: undefined, attemptStartedAt: undefined },
+        recoverSignature: Effect.succeed(false),
+      })
+      .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+    yield* Effect.yieldNow
+    yield* TestClock.adjust("95 seconds")
+    const exit = yield* Fiber.join(fiber)
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit))
+      expect(Cause.squash(exit.cause)).toMatchObject({
+        message: expect.stringContaining("went silent"),
+      })
+  }),
+)
